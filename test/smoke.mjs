@@ -4,6 +4,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "pine-mcp-test-"));
 fs.writeFileSync(path.join(root, "hello.txt"), "line one\nline two\n");
@@ -21,7 +22,10 @@ await client.connect(transport);
 
 const { tools } = await client.listTools();
 const names = tools.map((t) => t.name).sort();
-const expected = ["edit_file", "list_files", "pine_ask", "read_file", "run_command", "search_files", "write_file"];
+const expected = [
+  "edit_file", "git_diff", "git_status", "list_files", "pine_ask", "pine_models",
+  "read_file", "run_command", "search_files", "test_runner", "web_fetch", "write_file"
+];
 const missing = expected.filter((n) => !names.includes(n));
 if (missing.length) throw new Error("missing tools: " + missing.join(", "));
 
@@ -55,6 +59,23 @@ if (!cmd.includes("hi") || !cmd.includes(root)) throw new Error("run_command: " 
 
 const diff = await call("search_files", { pattern: "nothing-matches-this" });
 if (!diff.includes("no matches")) throw new Error("empty search: " + diff);
+
+// git + test_runner
+spawnSync("git", ["init", "-q"], { cwd: root });
+spawnSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", "add", "-A"], { cwd: root });
+spawnSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init"], { cwd: root });
+const gs = await call("git_status", {});
+if (!/## /.test(gs)) throw new Error("git_status: " + gs);
+fs.writeFileSync(path.join(root, "hello.txt"), "changed\n");
+const gd = await call("git_diff", { stat: true });
+if (!gd.includes("hello.txt")) throw new Error("git_diff: " + gd);
+
+fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ name: "t", scripts: { test: "node -e \"console.log(42)\"" } }));
+const tr = await call("test_runner", {});
+if (!tr.includes("42")) throw new Error("test_runner: " + tr);
+
+const wf = await call("web_fetch", { url: "https://example.com", max_chars: 500 });
+if (!/HTTP 200/.test(wf)) throw new Error("web_fetch: " + wf.slice(0, 120));
 
 await client.close();
 fs.rmSync(root, { recursive: true, force: true });

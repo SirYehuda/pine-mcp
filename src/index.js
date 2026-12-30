@@ -1,24 +1,49 @@
 #!/usr/bin/env node
 // pine-mcp — an MCP server that exposes pine's coding tools to any MCP client.
 //
-// Tools: list_files, read_file, write_file, edit_file, search_files, run_command, pine_ask
+// Tools: list_files, read_file, write_file, edit_file, search_files, run_command,
+//        git_status, git_diff, test_runner, web_fetch, pine_models, pine_ask
 //
-// Env:
-//   PINE_MCP_ROOT=<dir>      project root the tools are confined to (default: cwd)
-//   PINE_MCP_READONLY=1      disable write_file / edit_file / run_command
-//   PINE_MCP_ALLOW_SHELL=0   disable run_command only
+// Config: pine-mcp.json in the working dir, ~/.pine-mcp.json, or PINE_MCP_CONFIG=<path>
+//   { "root": "/path/to/project", "readOnly": false, "allowShell": true, "allowNetwork": true }
+//
+// Env (overrides the config file):
+//   PINE_MCP_ROOT=<dir>        project root the tools are confined to (default: cwd)
+//   PINE_MCP_READONLY=1        disable write_file / edit_file / run_command
+//   PINE_MCP_ALLOW_SHELL=0     disable run_command only
+//   PINE_MCP_ALLOW_NETWORK=0   disable web_fetch
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
+import os from "node:os";
 import { spawnSync } from "node:child_process";
 
-const VERSION = "1.0.0";
-const ROOT = path.resolve(process.env.PINE_MCP_ROOT || process.cwd());
-const READ_ONLY = process.env.PINE_MCP_READONLY === "1";
-const ALLOW_SHELL = process.env.PINE_MCP_ALLOW_SHELL !== "0" && !READ_ONLY;
+const VERSION = "1.1.0";
+
+function loadConfig() {
+  const candidates = [
+    process.env.PINE_MCP_CONFIG,
+    path.join(process.cwd(), "pine-mcp.json"),
+    path.join(os.homedir(), ".pine-mcp.json")
+  ].filter(Boolean);
+  for (const file of candidates) {
+    try {
+      return JSON.parse(fs.readFileSync(file, "utf8"));
+    } catch {
+      /* keep looking */
+    }
+  }
+  return {};
+}
+
+const FILE_CFG = loadConfig();
+const ROOT = path.resolve(process.env.PINE_MCP_ROOT || FILE_CFG.root || process.cwd());
+const READ_ONLY = process.env.PINE_MCP_READONLY === "1" || FILE_CFG.readOnly === true;
+const ALLOW_SHELL = process.env.PINE_MCP_ALLOW_SHELL !== "0" && FILE_CFG.allowShell !== false && !READ_ONLY;
+const ALLOW_NETWORK = process.env.PINE_MCP_ALLOW_NETWORK !== "0" && FILE_CFG.allowNetwork !== false;
 const SKIP_DIRS = new Set([".git", "node_modules", "target", "dist", "build", ".next", ".pine"]);
 
 const server = new McpServer({ name: "pine-mcp", version: VERSION });
@@ -214,6 +239,147 @@ server.tool(
     if (r.error) return fail(String(r.error.message || r.error));
     const out = (r.stdout || "") + (r.stderr ? `\n[stderr]\n${r.stderr}` : "");
     return text(out.trim() ? out : `(exit ${r.status})`);
+  }
+);
+
+// ---------- git ----------
+
+function git(args) {
+  const r = spawnSync("git", args, { cwd: ROOT, encoding: "utf8", timeout: 30_000, maxBuffer: 4 * 1024 * 1024 });
+  if (r.error) return fail(`git: ${r.error.message || r.error}`);
+  const out = `${r.stdout || ""}${r.stderr ? `\n${r.stderr}` : ""}`.trim();
+  return text(out || `(exit ${r.status})`);
+}
+
+server.tool(
+  "git_status",
+  "Show the working tree status (git status --short --branch).",
+  {},
+  async () => git(["status", "--short", "--branch"])
+);
+
+server.tool(
+  "git_diff",
+  "Show uncommitted changes, optionally for one path, staged only, or just the summary.",
+  {
+    path: z.string().optional().describe("limit to this path"),
+    stat: z.boolean().optional().describe("only the summary (--stat)"),
+    staged: z.boolean().optional().describe("show staged changes (--cached)")
+  },
+  async ({ path: p, stat, staged }) => {
+    const args = ["--no-pager", "diff"];
+    if (stat) args.push("--stat");
+    if (staged) args.push("--cached");
+    if (p) args.push(p);
+    return git(args);
+  }
+);
+
+// ---------- tests ----------
+
+/** Detect the project's test command from the files it has. */
+function detectTestCommand() {
+  const has = (f) => fs.existsSync(path.join(ROOT, f));
+  if (has("package.json")) {
+    try {
+      const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
+      if (pkg.scripts && pkg.scripts.test) return "npm test";
+    } catch {
+      /* ignore */
+    }
+  }
+  if (has("Cargo.toml")) return "cargo test";
+  if (has("pyproject.toml") || has("pytest.ini") || has("tests")) return "python3 -m pytest -q";
+  if (has("go.mod")) return "go test ./...";
+  if (has("Makefile")) return "make test";
+  if (has("Gemfile")) return "bundle exec rspec";
+  return null;
+}
+
+server.tool(
+  "test_runner",
+  "Run the project's test suite (auto-detected, or pass a command) and return the output.",
+  {
+    command: z.string().optional().describe("override the detected command"),
+    timeout: z.number().int().min(1).max(900).optional().describe("seconds (default 300)")
+  },
+  async ({ command, timeout }) => {
+    const cmd = command || detectTestCommand();
+    if (!cmd) return fail("no test command detected — pass `command`");
+    const r = spawnSync("sh", ["-c", cmd], {
+      cwd: ROOT,
+      encoding: "utf8",
+      timeout: (timeout ?? 300) * 1000,
+      maxBuffer: 8 * 1024 * 1024
+    });
+    if (r.error) return fail(String(r.error.message || r.error));
+    const tail = `${r.stdout || ""}${r.stderr ? `\n[stderr]\n${r.stderr}` : ""}`.trim();
+    const lines = tail.split("\n");
+    const shown =
+      lines.length > 120 ? [...lines.slice(0, 60), `… ${lines.length - 120} lines …`, ...lines.slice(-60)] : lines;
+    return text(`$ ${cmd}\n${shown.join("\n") || "(no output)"}\nexit ${r.status}`);
+  }
+);
+
+// ---------- network ----------
+
+server.tool(
+  "web_fetch",
+  "Fetch a URL and return its body as text (truncated). Disable with PINE_MCP_ALLOW_NETWORK=0.",
+  {
+    url: z.string().url().describe("http(s) URL"),
+    max_chars: z.number().int().min(200).max(200000).optional().describe("truncate output (default 20000)")
+  },
+  async ({ url, max_chars }) => {
+    if (!ALLOW_NETWORK) return fail("web_fetch is disabled (PINE_MCP_ALLOW_NETWORK=0)");
+    try {
+      const res = await fetch(url, {
+        headers: { "User-Agent": `pine-mcp/${VERSION}` },
+        signal: AbortSignal.timeout(20_000)
+      });
+      const body = await res.text();
+      const limit = max_chars ?? 20000;
+      return text(`HTTP ${res.status}\n\n${body.slice(0, limit)}${body.length > limit ? "\n…(truncated)" : ""}`);
+    } catch (e) {
+      return fail(`fetch failed: ${e.message || e}`);
+    }
+  }
+);
+
+// ---------- pine endpoint ----------
+
+/** Endpoint settings written by the pine CLI (base URL, model, key). */
+function pineSettings() {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(os.homedir(), ".pine", "config.json"), "utf8"));
+  } catch {
+    return {};
+  }
+}
+
+server.tool(
+  "pine_models",
+  "List the models available on the endpoint pine is connected to (reads the pine config).",
+  { filter: z.string().optional().describe("only show ids containing this text") },
+  async ({ filter }) => {
+    const cfg = pineSettings();
+    const base = String(cfg.baseUrl || "https://api.openai.com/v1").replace(/\/+$/, "");
+    try {
+      const res = await fetch(`${base}/models`, {
+        headers: cfg.apiKey ? { Authorization: `Bearer ${cfg.apiKey}` } : {},
+        signal: AbortSignal.timeout(20_000)
+      });
+      if (!res.ok) return fail(`HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
+      const data = await res.json();
+      const ids = (data.data || data.models || [])
+        .map((m) => (typeof m === "string" ? m : m.id || m.name))
+        .filter(Boolean)
+        .filter((id) => !filter || id.toLowerCase().includes(String(filter).toLowerCase()));
+      const head = cfg.model ? `current: ${cfg.model}\n\n` : "";
+      return text(head + (ids.slice(0, 200).join("\n") || "(no models)"));
+    } catch (e) {
+      return fail(`could not list models: ${e.message || e}`);
+    }
   }
 );
 
