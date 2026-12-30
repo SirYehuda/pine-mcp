@@ -1,0 +1,19 @@
+{
+  "name": "pine-mcp",
+  "version": "1.0.0",
+  "description": "MCP server that exposes pine's coding tools (files, search, shell) to any MCP client.",
+  "type": "module",
+  "bin": {
+    "pine-mcp": "./src/index.js"
+  },
+  "main": "./src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node test/smoke.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.0.0",
+    "zod": "^3.23.0"
+  },
+  "license": "MIT"
+}
